@@ -61,3 +61,36 @@ test("a shell handed over by the previous build's PTY host reaches the page whol
   ]);
   assert.deepEqual(fromPage, [[size, false]]);
 });
+
+test("request targets that fail to parse get 400 instead of ending the daemon", async (t) => {
+  const server = await startServer({ bundleDir: __dirname, token: 'f'.repeat(64) });
+  t.after(() => server.close());
+  const raw = (target) =>
+    new Promise((resolve, reject) => {
+      const socket = require('node:net').connect(Number(new URL(server.pageUrl).port), '127.0.0.1');
+      let answer = '';
+      socket.on('data', (chunk) => (answer += chunk));
+      socket.on('end', () => resolve(answer.split('\r\n', 1)[0]));
+      socket.on('error', reject);
+      socket.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+    });
+  assert.equal(await raw('//'), 'HTTP/1.1 400 Bad Request');
+  assert.equal(await raw('/%ZZ'), 'HTTP/1.1 400 Bad Request');
+  assert.equal(await raw('/%00'), 'HTTP/1.1 400 Bad Request');
+});
+
+test('a precompressed file that fails to decompress ends its response, not the daemon', async (t) => {
+  const fs = require('node:fs');
+  const bundleDir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'panelwarp-bundle-'));
+  fs.mkdirSync(`${bundleDir}/wasm`);
+  fs.writeFileSync(`${bundleDir}/wasm/broken.js.br`, 'not brotli');
+  const server = await startServer({ bundleDir, token: 'f'.repeat(64) });
+  t.after(() => {
+    server.close();
+    fs.rmSync(bundleDir, { recursive: true, force: true });
+  });
+  await fetch(new URL('/wasm/broken.js', server.pageUrl), { headers: { 'accept-encoding': 'identity' } })
+    .then((response) => response.text())
+    .catch(() => {});
+  assert.equal((await fetch(new URL('/nothing.js', server.pageUrl))).status, 404);
+});

@@ -81,10 +81,19 @@ function openLog(file) {
 }
 
 /**
- * @param {{storageDir: string, bundleDir: string, staticPort?: number, log: (msg: string) => void}} options
+ * `daemonCommand` runs daemon.js when this runtime can't run a script itself, like a single-file
+ * executable.
+ * @param {{storageDir: string, bundleDir: string, staticPort?: number, log: (msg: string) => void,
+ *          daemonCommand?: string[]}} options
  * @returns {Promise<{pid: number, pageUrl: string, staticOrigin: string, ptyBaseUrl: string}>}
  */
-async function ensurePtyHost({ storageDir, bundleDir, staticPort = 0, log }) {
+async function ensurePtyHost({
+  storageDir,
+  bundleDir,
+  staticPort = 0,
+  log,
+  daemonCommand = [process.execPath, path.join(__dirname, 'daemon.js')],
+}) {
   fs.mkdirSync(storageDir, { recursive: true });
   const stateFile = path.join(storageDir, STATE_FILE);
   const key = buildKey(bundleDir);
@@ -101,8 +110,8 @@ async function ensurePtyHost({ storageDir, bundleDir, staticPort = 0, log }) {
   const logFile = path.join(storageDir, LOG_FILE);
   const nonce = crypto.randomBytes(16).toString('hex');
   const out = openLog(logFile);
-  // VS Code's own runtime as plain Node, as VS Code starts its helper processes.
-  const child = spawn(process.execPath, [path.join(__dirname, 'daemon.js')], {
+  // By default VS Code's own runtime as plain Node, as VS Code starts its helper processes.
+  const child = spawn(daemonCommand[0], daemonCommand.slice(1), {
     detached: true,
     stdio: ['ignore', out, out],
     cwd: os.homedir(),
