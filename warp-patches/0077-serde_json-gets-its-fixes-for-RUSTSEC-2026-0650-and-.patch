@@ -1,0 +1,27 @@
+From 2dd14ebfbe714cf03dc2b87ba150b65b0e8f2cb1 Mon Sep 17 00:00:00 2001
+From: Alex Brodsky <122503996+Albro3459@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:40:26 -0600
+Subject: [PATCH 77/78] serde_json gets its fixes for RUSTSEC-2026-0650 and
+ RUSTSEC-2026-0649
+
+serde_json 1.0.157, while staying on Warp c75f182. Warp turns on raw_value for the whole workspace, which is what both advisories need, and the web bundle the panel loads parses JSON into values with it. No other crate moves, and 1.0.157 needs Rust 1.71, below the pinned 1.92.0
+---
+ Cargo.lock | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4f57ea0..08937b2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -12517,9 +12517,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.150"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "itoa",
+  "memchr",

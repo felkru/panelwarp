@@ -29,6 +29,23 @@ const SETTINGS_SYNC_KEY = 'HostSettingsSync';
 const SYNC_META_KEY = '__panelwarpSync';
 /** Ids of changes from other machines remembered as applied. */
 const MAX_APPLIED_SYNC_IDS = 50;
+// Settings the map gained after earlier versions moved settings into settings.toml. Warp declares
+// them with maybe_define_setting!, which gen-settings-map.py used to skip, so the mirror kept their
+// values like any other entry.
+const LATER_MAPPED = [
+  'AddedSubshellCommands',
+  'CustomSecretRegexList',
+  'EnableSSHWrapper',
+  'EnableSshWarpification',
+  'SshExtensionInstallModeSetting',
+  'SshHostsDenylist',
+  'SshTmuxDeprecationNoticePending',
+  'SubshellCommandsDenylist',
+  'UseSshTmuxWrapper',
+];
+// What the migration marker holds once settings.toml also has the LATER_MAPPED settings. Earlier
+// versions leave it empty.
+const MIGRATED_WITH_LATER_MAPPED = '2';
 
 const KEYBINDINGS_HEADER = `# Warp panel keybindings (same format as desktop Warp's ~/.warp/keybindings.yaml).
 # Each line maps an action to its keys, or to none to unbind it, e.g.
@@ -337,8 +354,34 @@ class SettingsFile {
     // The files now hold the mirror's settings, including any that came from another machine
     const meta = this.globalState.get(this.storageKey, {})[SYNC_META_KEY];
     this.writeAppliedSyncIds(typeof meta?.id === 'string' ? [meta.id] : []);
-    fs.writeFileSync(this.migratedFile, '');
+    fs.writeFileSync(this.migratedFile, MIGRATED_WITH_LATER_MAPPED);
     this.log.appendLine('moved settings into settings.toml');
+  }
+
+  /**
+   * Moves the LATER_MAPPED settings from the mirror into settings.toml, once per machine that
+   * migrated before the map had them. Without this they'd go back to their defaults, since the file
+   * doesn't set them. A value the file already sets stays.
+   */
+  moveLaterMapped() {
+    try {
+      if (fs.readFileSync(this.migratedFile, 'utf8') === MIGRATED_WITH_LATER_MAPPED) return;
+      const text = read(this.file);
+      const doc = TOML.parse(text);
+      const mirror = this.mirrorEntries();
+      const moved = {};
+      for (const key of LATER_MAPPED) {
+        if (key in mirror && getPath(doc, SETTINGS_MAP[key]) === undefined) moved[key] = mirror[key];
+      }
+      if (Object.keys(moved).length) {
+        fs.writeFileSync(this.file, updateToml(text, moved));
+        this.log.appendLine(`moved ${Object.keys(moved).join(', ')} into settings.toml`);
+      }
+      fs.writeFileSync(this.migratedFile, MIGRATED_WITH_LATER_MAPPED);
+    } catch (error) {
+      // E.g. settings.toml doesn't parse: sync() reports that, and this runs again once it does
+      this.log.appendLine(`settings.toml: couldn't move settings from the mirror: ${error.message}`);
+    }
   }
 
   /**
@@ -354,6 +397,7 @@ class SettingsFile {
       this.state = this.mirrorEntries();
       return { changes: {}, errors: [] };
     }
+    this.moveLaterMapped();
     this.pullSynced();
     this.promoteEditedDefaults();
     let errors;

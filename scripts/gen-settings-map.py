@@ -11,6 +11,8 @@ import json, os, re, sys
 src = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser('~/Documents/programming/warp')
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'media', 'settings-map.json')
 start = re.compile(r'\b[a-z_][a-z0-9_]*:\s*([A-Z][A-Za-z0-9]*)\s*\{')
+# maybe_define_setting!(TypeName, group: Group, { type: .., [storage_key: "..",] toml_path: "..", .. })
+maybe_start = re.compile(r'\bmaybe_define_setting!\(\s*([A-Z][A-Za-z0-9]*)\s*,[^{]*\{')
 enum_start = re.compile(r'implement_setting_for_enum!\(\s*([A-Z][A-Za-z0-9]*)\s*,')
 mapping = {}
 for root, _, files in os.walk(src):
@@ -29,7 +31,7 @@ for root, _, files in os.walk(src):
             if toml:
                 key = re.search(r'\bstorage_key:\s*"([^"]+)"', body)
                 mapping[key.group(1) if key else m.group(1)] = toml.group(1)
-        for m in start.finditer(text):
+        for m in [*start.finditer(text), *maybe_start.finditer(text)]:
             depth, i = 1, m.end()
             while depth and i < len(text):
                 depth += {'{': 1, '}': -1}.get(text[i], 0)

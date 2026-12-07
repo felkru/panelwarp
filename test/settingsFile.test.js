@@ -301,6 +301,26 @@ test('migration backs up an old settings view and preserves file-only keys on UI
   assert.equal(doc.custom.keep_me, 'yes');
 });
 
+test('settings the map gained after migrating move from the mirror into settings.toml once', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'panelwarp-migration-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Migrated by an earlier version, whose map left out the secret regex list
+  fs.writeFileSync(path.join(dir, '.settings-migrated'), '');
+  fs.writeFileSync(path.join(dir, 'settings.toml'), '[appearance.text]\nfont_size = 14\n');
+  const rules = [{ pattern: '\\bsk-[A-Za-z0-9_\\-]{10,}', name: 'Generic SK' }, { pattern: 'ghp_[A-Za-z0-9]{36}' }];
+  const mirror = { FontSize: '"13"', CustomSecretRegexList: JSON.stringify(JSON.stringify(rules)) };
+  const f = await fixture(t, { dir, mirror });
+  const doc = TOML.parse(fs.readFileSync(f.settings.file, 'utf8'));
+  assert.deepEqual(JSON.parse(JSON.stringify(doc.privacy.custom_secret_regex_list)), rules);
+  assert.equal(doc.appearance.text.font_size, 14);
+  assert.equal(f.settings.state.CustomSecretRegexList, mirror.CustomSecretRegexList);
+  // Removed from the file while no window ran, the list stays removed
+  fs.writeFileSync(f.settings.file, '[appearance.text]\nfont_size = 14\n');
+  const again = await fixture(t, { dir, mirror });
+  assert.equal(TOML.parse(fs.readFileSync(again.settings.file, 'utf8')).privacy, undefined);
+  assert.equal(again.settings.state.CustomSecretRegexList, undefined);
+});
+
 test('the filesystem watcher applies edits from another editor', { timeout: 3000 }, async (t) => {
   const f = await fixture(t, { mirror: { FontSize: '"13"' }, watch: true });
   const changed = f.nextChange();
