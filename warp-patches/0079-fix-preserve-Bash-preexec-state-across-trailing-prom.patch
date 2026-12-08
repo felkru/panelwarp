@@ -1,0 +1,77 @@
+From 4b4a5f592668929ff1c0b53acd88faf55c5d4f74 Mon Sep 17 00:00:00 2001
+From: Safia Abdalla <safia@safia.rocks>
+Date: Mon, 7 Dec 2026 18:10:14 -0800
+Subject: [PATCH 79/79] fix: preserve Bash preexec state across trailing prompt
+ callbacks (#17098)
+
+Leaves out its changes to orchestration_event_streamer_tests.rs and server_api/ai_tests.rs, test refactors for code that isn't in this Warp base yet
+
+(cherry picked from commit 1bd8fe44bb6988df4221182d3426e29047a79c3d)
+---
+ app/assets/bundled/bootstrap/bash.sh         | 23 ++++++++++----------
+ crates/integration/src/test/bootstrapping.rs | 12 ++++++++++
+ 2 files changed, 23 insertions(+), 12 deletions(-)
+
+diff --git a/app/assets/bundled/bootstrap/bash.sh b/app/assets/bundled/bootstrap/bash.sh
+index 2556841..5bd2d4a 100644
+--- a/app/assets/bundled/bootstrap/bash.sh
++++ b/app/assets/bundled/bootstrap/bash.sh
+@@ -259,24 +259,23 @@
+              # We're doing something related to displaying the prompt.  Let the
+              # prompt set the title instead of me.
+              return
+-         else
+-             # If we're in a subshell, then the prompt won't be re-displayed to put
+-             # us back into interactive mode, so let's not set the variable back.
+-             # In other words, if you have a subshell like
+-             #   (sleep 1; sleep 2)
+-             # You want to see the 'sleep 2' as a set_command_title as well.
+-             if [[ 0 -eq "${BASH_SUBSHELL:-}" ]]; then
+-                 __bp_preexec_interactive_mode=""
+-             fi
+          fi
+ 
+          if  __bp_in_prompt_command "${BASH_COMMAND:-}"; then
+-             # If we're executing something inside our prompt_command then we don't
+-             # want to call preexec. Bash prior to 3.1 can't detect this at all :/
+-             __bp_preexec_interactive_mode=""
++             # Prompt callbacks can run after __bp_interactive_mode. They must not consume the
++             # flag that enables preexec for the next user command.
+              return
+          fi
+ 
++         # If we're in a subshell, then the prompt won't be re-displayed to put
++         # us back into interactive mode, so let's not set the variable back.
++         # In other words, if you have a subshell like
++         #   (sleep 1; sleep 2)
++         # You want to see the 'sleep 2' as a set_command_title as well.
++         if [[ 0 -eq "${BASH_SUBSHELL:-}" ]]; then
++             __bp_preexec_interactive_mode=""
++         fi
++
+          local this_command
+          this_command=$(
+              export LC_ALL=C
+diff --git a/crates/integration/src/test/bootstrapping.rs b/crates/integration/src/test/bootstrapping.rs
+index ac043d9..a167bd8 100644
+--- a/crates/integration/src/test/bootstrapping.rs
++++ b/crates/integration/src/test/bootstrapping.rs
+@@ -338,6 +338,18 @@ PROMPT_COMMAND=('printf "\033]0;TEST_TAB_TITLE\a"' 'echo hello')
+             "Assert the user's tab title used",
+             "TEST_TAB_TITLE".to_string(),
+         ))
++        .with_step(execute_command_for_single_terminal_in_tab(
++            0,
++            "PROMPT_COMMAND+=(':')".to_string(),
++            ExpectedExitStatus::Success,
++            (),
++        ))
++        .with_step(execute_command_for_single_terminal_in_tab(
++            0,
++            "echo after_prompt_callback".to_string(),
++            ExpectedExitStatus::Success,
++            "after_prompt_callback",
++        ))
+ }
+ 
+ /// Ensures that the zsh bootstrap script's precmd/preexec hooks work correctly when the user
