@@ -656,8 +656,12 @@ function activate(context) {
     (limit) => provider.history?.recent(limit) ?? [],
     (command, pwd, exitCode) => provider.history?.nextCommandContext(command, pwd, exitCode) ?? null,
   );
-  provider.agents = new AgentConversations(context.globalState, log, provider.ai, () =>
-    provider.panelSettings.ai(),
+  provider.agents = new AgentConversations(
+    context.globalState,
+    log,
+    provider.ai,
+    () => provider.panelSettings.ai(),
+    () => provider.panelSettings.get('Notifications'),
   );
   freeTerminalShortcut(context, log);
   context.subscriptions.push(provider.agents.watchFinished());

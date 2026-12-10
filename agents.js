@@ -61,6 +61,30 @@ const LSREGISTER =
 
 const fromClaudeExtension = (c) => c.agent === 'claude' && c.entrypoint === 'claude-vscode';
 
+// What a session you run yourself says it came from: Claude Code's `entrypoint` in a terminal or its
+// VS Code extension, Codex's `originator` in its CLI or VS Code extension (Codex's first-party
+// clients, recorded once when the session starts). Scripted runs (the Agent SDKs, `claude -p`,
+// `codex exec`) and apps that run agents for you and send their own notifications (T3 Code and
+// other Codex app-server clients) record their own names. Older versions of both wrote neither.
+const OWN_CLAUDE_ENTRYPOINTS = new Set(['', 'cli', 'claude-vscode']);
+const OWN_CODEX_ORIGINATORS = new Set(['', 'codex_cli_rs', 'codex-tui', 'codex_vscode']);
+
+/** False for a scripted conversation or one an app runs for you. */
+function runByYou(conversation) {
+  if (conversation.agent === 'claude') return OWN_CLAUDE_ENTRYPOINTS.has(conversation.entrypoint);
+  if (conversation.agent === 'codex') return OWN_CODEX_ORIGINATORS.has(conversation.originator);
+  return true;
+}
+
+/**
+ * Whether Warp's notification settings (its `Notifications` entry) let a finished turn be
+ * announced: not with notifications turned off or "Notify when an agent completes a task"
+ * unchecked. Before they're turned on (or after their banner was closed), turns are announced.
+ */
+function agentNotificationsOn(notifications) {
+  return notifications?.mode !== 'Disabled' && notifications?.is_agent_task_completed_enabled !== false;
+}
+
 /** This window's workspace folder that is `cwd` or contains it (the deepest), or ''. */
 function folderFor(cwd) {
   if (!cwd) return '';
@@ -238,7 +262,8 @@ const claude = {
     // `turn_duration` after only some turns.
     let doneAt = 0;
     let state = 'idle';
-    // Where the latest turn ran: "claude-vscode" (the Claude Code extension) or "cli".
+    // Where the latest turn ran: "claude-vscode" (the Claude Code extension), "cli" or an app
+    // running Claude Code (e.g. "sdk-ts").
     let entrypoint = '';
     for (const entry of jsonLines(file, size, 'tail')) {
       if (entry.type === 'custom-title' && entry.customTitle) customTitle = entry.customTitle;
@@ -299,10 +324,13 @@ const codex = {
     let id = '';
     let cwd = '';
     let firstPrompt = '';
+    // The client that started it, e.g. "codex-tui" or an app-server client's name.
+    let originator = '';
     for (const entry of jsonLines(file, size, 'head')) {
       const meta = entry.type === 'session_meta' ? entry.payload : entry;
       id ||= (entry.type === 'session_meta' || !entry.type ? meta?.id : '') || '';
       cwd ||= meta?.cwd || '';
+      originator ||= (entry.type === 'session_meta' && meta?.originator) || '';
       const message = codexMessage(entry);
       if (!firstPrompt && message?.role === 'user') firstPrompt = message.text;
       if (id && cwd && firstPrompt) break;
@@ -324,7 +352,7 @@ const codex = {
         state = 'working';
       }
     }
-    return { id, title: oneLine(firstPrompt), cwd, doneAt, state };
+    return { id, title: oneLine(firstPrompt), cwd, doneAt, state, originator };
   },
 
   transcript: ({ file, size }) => jsonLines(file, size, 'tail').map(codexMessage).filter(Boolean),
@@ -382,12 +410,14 @@ class AgentConversations {
   /**
    * @param {import('./ai').WarpAi} ai for the OpenRouter key
    * @param {() => object} settings panelSettings.ai()
+   * @param {() => object | undefined} notifications Warp's notification settings
    */
-  constructor(globalState, log, ai, settings) {
+  constructor(globalState, log, ai, settings, notifications) {
     this.globalState = globalState;
     this.log = log;
     this.ai = ai;
     this.settings = settings;
+    this.notifications = notifications;
     // Parsed conversations by file + mtime, and summaries by agent:id:mtime.
     this.parsed = new Map();
     this.summaries = new Map();
@@ -450,8 +480,9 @@ class AgentConversations {
 
   /**
    * Notifies once when a conversation's turn has finished and nobody has looked at it yet (Claude
-   * Code in the VS Code extension or a terminal, Codex, Gemini). Turns already finished when this
-   * starts aren't announced. Returns a disposable.
+   * Code in the VS Code extension or a terminal, Codex, Gemini), unless Warp's notification
+   * settings say not to. Turns already finished when this starts, or while those settings were off,
+   * aren't announced, nor are conversations an app runs for you. Returns a disposable.
    */
   watchFinished() {
     const announced = new Map();
@@ -486,6 +517,7 @@ class AgentConversations {
         announced.set(key, doneAt);
         if (doneAt <= Math.max(since, seen[key] || 0)) continue;
         if (this.warpNoticeAt && Math.abs(this.warpNoticeAt - doneAt) < WARP_NOTICE_MS) continue;
+        if (!runByYou(conversation) || !agentNotificationsOn(this.notifications())) continue;
         if (!claimTurn(key, doneAt)) continue;
         this.log.appendLine(`agents: ${key} finished; notifying`);
         notifyFinished(conversation, folder, () => this.open(agent, id), this.log);
