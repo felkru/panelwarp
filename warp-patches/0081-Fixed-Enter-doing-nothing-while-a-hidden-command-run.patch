@@ -1,0 +1,45 @@
+From 67cea06a55744046a18d1edeca1e0069cf42bf52 Mon Sep 17 00:00:00 2001
+From: Alex Brodsky <122503996+Albro3459@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:19:12 -0600
+Subject: [PATCH 81/81] Fixed Enter doing nothing while a hidden command runs
+
+Sometimes Enter did nothing, and only clicking the input or pressing it twice more ran the command.
+
+Enter is queued while an in-band command holds the shell, but every finished block also starts a 100 ms timer that runs the queued command. When that timer fired during the next in-band command, the start was refused, the queue was cleared, and focus moved to the terminal, which also ignored the second Enter.
+
+A queued command now stays queued while an in-band block is active, and runs once the shell is free
+---
+ app/src/terminal/input.rs | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/terminal/input.rs b/app/src/terminal/input.rs
+index f95bbf1..d94c520 100644
+--- a/app/src/terminal/input.rs
++++ b/app/src/terminal/input.rs
+@@ -7726,6 +7726,17 @@ impl Input {
+             return;
+         }
+ 
++        // An in-band block would refuse the start, and the queued command would be lost
++        if self
++            .model
++            .lock()
++            .block_list()
++            .active_block()
++            .is_in_band_command_block()
++        {
++            return;
++        }
++
+         if self.can_execute_command(ctx).is_no() {
+             return;
+         }
+@@ -7880,7 +7891,7 @@ impl Input {
+                 if !input.has_pending_command() {
+                     return;
+                 }
+-                // On the last attempt, try anyway rather than drop the command.
++                // The last attempt runs even if the in-band count is stuck
+                 if !input.is_shell_held_by_in_band_command() || attempt + 1 >= MAX_ATTEMPTS {
+                     input.execute_pending_command(ctx);
+                 }

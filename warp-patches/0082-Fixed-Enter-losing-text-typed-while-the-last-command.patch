@@ -1,0 +1,260 @@
+From 2485c6fde985c8fe86beb7f1f1e92b76f0fe523e Mon Sep 17 00:00:00 2001
+From: Alex Brodsky <122503996+Albro3459@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:25:54 -0600
+Subject: [PATCH 82/82] Fixed Enter losing text typed while the last command
+ ran
+
+Typing the next command while one ran, then pressing Enter just as it ended, lost the text. If part was typed after it ended, only that part ran.
+
+That text sits in the shell until Warp asks for it, about 130 ms after the command ends. Until then the input is empty, so Enter ran an empty command and cleared the shell's line first.
+
+Enter now waits in the queue until the shell reports the text, for up to a second after the prompt returns. Pasted text counts too. The queue gives up once another command runs, so it never runs text that wasn't submitted
+---
+ app/src/terminal/input.rs                | 37 +++++++++++++++++++-----
+ app/src/terminal/model/blocks.rs         |  3 +-
+ app/src/terminal/model/early_output.rs   | 37 ++++++++++++++++++++++--
+ app/src/terminal/model/terminal_model.rs |  1 +
+ app/src/terminal/view.rs                 |  2 ++
+ 5 files changed, 70 insertions(+), 10 deletions(-)
+
+diff --git a/app/src/terminal/input.rs b/app/src/terminal/input.rs
+index d94c520..f3238f8 100644
+--- a/app/src/terminal/input.rs
++++ b/app/src/terminal/input.rs
+@@ -7749,6 +7749,7 @@ impl Input {
+                 });
+                 command
+             }
++            Some(PendingCommand::InputBuffer) if self.is_waiting_for_typeahead() => return,
+             Some(PendingCommand::InputBuffer) => self.get_command(ctx),
+             None => return,
+         };
+@@ -7841,14 +7842,15 @@ impl Input {
+ 
+     /// Like [`Self::try_execute_command`] for the command the user submitted from the input
+     /// buffer, except that while an in-band command (e.g. a completions generator) briefly holds
+-    /// the shell, the command is queued instead of dropped. It then runs from the buffer, which
+-    /// stays read-only until then, once that block completes (see `execute_pending_command`).
++    /// the shell, or typeahead hasn't reached the buffer, the command is queued instead of dropped.
++    /// It then runs from the buffer, which stays read-only until then (see
++    /// `execute_pending_command`).
+     fn try_execute_or_queue_buffer_command(
+         &mut self,
+         command: &str,
+         ctx: &mut ViewContext<Self>,
+     ) -> bool {
+-        if self.is_shell_held_by_in_band_command() {
++        if self.is_shell_held_by_in_band_command() || self.is_waiting_for_typeahead() {
+             let can_execute = self.can_execute_command(ctx);
+             let blocked_by_user_command = matches!(
+                 &can_execute,
+@@ -7879,16 +7881,23 @@ impl Input {
+                 || (block_list.is_bootstrapped() && active_block.session_id().is_none()))
+     }
+ 
++    /// Whether text typed during the last command hasn't reached the buffer yet.
++    fn is_waiting_for_typeahead(&self) -> bool {
++        let model = self.model.lock();
++        !model.shared_session_status().is_sharer_or_viewer()
++            && model.block_list().early_output().is_waiting_for_report()
++    }
++
+     /// Retries a command queued by [`Self::try_execute_or_queue_buffer_command`] until the shell
+-    /// is free. Gives up after a few seconds and makes the buffer editable again, so the input
+-    /// never stays locked.
++    /// is free. Gives up after a few seconds, or once another command runs, and makes the buffer
++    /// editable again, so the input never stays locked.
+     fn retry_queued_buffer_command(&mut self, attempt: u32, ctx: &mut ViewContext<Self>) {
+         const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+         const MAX_ATTEMPTS: u32 = 50;
+         let _ = ctx.spawn(
+             async move { warpui::r#async::Timer::after(RETRY_INTERVAL).await },
+             move |input, _, ctx| {
+-                if !input.has_pending_command() {
++                if !matches!(input.pending_command, Some(PendingCommand::InputBuffer)) {
+                     return;
+                 }
+                 // The last attempt runs even if the in-band count is stuck
+@@ -7898,7 +7907,12 @@ impl Input {
+                 if !input.has_pending_command() {
+                     return;
+                 }
+-                if attempt + 1 < MAX_ATTEMPTS {
++                // Text typed during another command was never submitted, so it can't run from here
++                let is_other_command_running = matches!(
++                    input.can_execute_command(ctx),
++                    CanExecuteCommand::No(reason) if reason.is_existing_active_command()
++                );
++                if attempt + 1 < MAX_ATTEMPTS && !is_other_command_running {
+                     input.retry_queued_buffer_command(attempt + 1, ctx);
+                 } else {
+                     log::warn!(
+@@ -9596,8 +9610,17 @@ impl Input {
+         typeahead: &str,
+         ctx: &mut ViewContext<Self>,
+     ) {
++        let is_queued = matches!(self.pending_command, Some(PendingCommand::InputBuffer));
+         self.editor.update(ctx, |view, ctx| {
++            // A queued command keeps the buffer read-only, which would drop the text
++            let interaction_state = view.interaction_state(ctx);
++            if is_queued {
++                view.set_interaction_state(InteractionState::Editable, ctx);
++            }
+             view.replace_first_n_characters(num_typeahead_chars_inserted, typeahead, ctx);
++            if is_queued {
++                view.set_interaction_state(interaction_state, ctx);
++            }
+             view.move_to_buffer_end(ctx);
+         });
+     }
+diff --git a/app/src/terminal/model/blocks.rs b/app/src/terminal/model/blocks.rs
+index 902ce5d..f2e1a0a 100644
+--- a/app/src/terminal/model/blocks.rs
++++ b/app/src/terminal/model/blocks.rs
+@@ -3360,7 +3360,8 @@ impl BlockList {
+         // Since typeahead is only generated by user input, we don't start collecting
+         // it (or separating it from background output) until the session is fully bootstrapped.
+         if self.is_bootstrapping_precmd_done() {
+-            self.early_output.precmd();
++            self.early_output
++                .precmd(data.was_sent_after_in_band_command());
+         }
+ 
+         // If this is the Precmd following an in-band command, the payload is not populated. If the payload
+diff --git a/app/src/terminal/model/early_output.rs b/app/src/terminal/model/early_output.rs
+index 60af862..e35cd1e 100644
+--- a/app/src/terminal/model/early_output.rs
++++ b/app/src/terminal/model/early_output.rs
+@@ -1,6 +1,8 @@
+ use std::collections::{HashMap, VecDeque};
+ use std::mem;
++use std::time::Duration;
+ 
++use instant::Instant;
+ use pathfinder_color::ColorU;
+ use string_offset::CharOffset;
+ use warp_errors::report_error;
+@@ -23,6 +25,9 @@ use crate::terminal::view::CONTROL_MASTER_ERROR_REGEX;
+ #[path = "early_output_tests.rs"]
+ mod tests;
+ 
++/// The report may never come, like when zsh is in vi command mode.
++const REPORT_TIMEOUT: Duration = Duration::from_secs(1);
++
+ /// The approach we're using to detect user typeahead.
+ #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+ pub enum TypeaheadMode {
+@@ -64,6 +69,10 @@ pub struct EarlyOutput {
+     /// carriage return. We can't rely on the last character of `typeahead` for
+     /// this, because it only stores _matched_ typeahead.
+     just_matched_carriage_return: bool,
++    /// Whether the user typed during a command and the shell hasn't reported its input since.
++    has_unreported_input: bool,
++    /// When the shell last returned to its prompt after a user's command.
++    prompt_returned_at: Option<Instant>,
+ 
+     /// The event proxy sends terminal events (in this case, typeahead), to the
+     /// terminal view.
+@@ -82,6 +91,8 @@ impl EarlyOutput {
+             typeahead_chars_inserted: 0.into(),
+             unmatched_input: VecDeque::new(),
+             just_matched_carriage_return: false,
++            has_unreported_input: false,
++            prompt_returned_at: None,
+             event_proxy,
+             pending_background_block: None,
+         }
+@@ -96,6 +107,7 @@ impl EarlyOutput {
+         } else {
+             TypeaheadMode::InputMatching
+         };
++        self.has_unreported_input = false;
+         log::info!("Configured typeahead mode as {:?}", self.mode);
+     }
+ 
+@@ -111,14 +123,29 @@ impl EarlyOutput {
+                 // Only keep control characters that we expect to match in the echoed typeahead.
+                 !ch.is_ascii_control() || *ch == '\r'
+             }));
++        } else if input.chars().any(|ch| !ch.is_ascii_control()) {
++            self.has_unreported_input = true;
+         }
+     }
+ 
++    /// Whether typeahead may still be in the shell, where running a command would clear it.
++    pub fn is_waiting_for_report(&self) -> bool {
++        self.has_unreported_input
++            && self
++                .prompt_returned_at
++                .is_some_and(|returned_at| returned_at.elapsed() < REPORT_TIMEOUT)
++    }
++
++    pub fn stop_waiting_for_report(&mut self) {
++        self.has_unreported_input = false;
++    }
++
+     /// Reset the unmatched user input. This is called between blocks so that
+     /// unmatched potential typeahead from one command doesn't throw off input
+     /// matching for the rest of the session.
+     pub fn reset_user_input(&mut self) {
+         self.unmatched_input.clear();
++        self.has_unreported_input = false;
+     }
+ 
+     /// Returns whether the next user input character matches `ch`. If it does
+@@ -187,8 +214,8 @@ impl EarlyOutput {
+ 
+     /// Update typeahead state before the next command. This is called from the
+     /// blocklist's precmd hook, but doesn't implement the [`ansi::Handler`]
+-    /// interface because it doesn't need precmd data.
+-    pub fn precmd(&mut self) {
++    /// interface because it doesn't need the rest of the precmd data.
++    pub fn precmd(&mut self, is_after_in_band_command: bool) {
+         // On precmd, clear accumulated typeahead for the previous command.
+         safe_debug!(
+             safe: ("Clearing accumulated typeahead"),
+@@ -196,6 +223,9 @@ impl EarlyOutput {
+         );
+         self.typeahead.clear();
+         self.typeahead_chars_inserted = 0.into();
++        if !is_after_in_band_command {
++            self.prompt_returned_at = Some(Instant::now());
++        }
+     }
+ 
+     /// Update early output state once the next command has started running. After
+@@ -340,6 +370,9 @@ impl ansi::Handler for EarlyOutputHandler<'_> {
+             // already cleared it. If we overwrite our stored typeahead before
+             // the terminal view has added it to the input buffer, it will be
+             // lost.
++            if self.inner().typeahead.is_empty() {
++                self.inner().stop_waiting_for_report();
++            }
+             return;
+         }
+ 
+diff --git a/app/src/terminal/model/terminal_model.rs b/app/src/terminal/model/terminal_model.rs
+index e97d8ea..4b608c5 100644
+--- a/app/src/terminal/model/terminal_model.rs
++++ b/app/src/terminal/model/terminal_model.rs
+@@ -2406,6 +2406,7 @@ impl TerminalModel {
+ 
+     /// Takes accumulated typeahead that should be inserted into a front-end input editor.
+     pub fn take_typeahead_for_input(&mut self) -> Option<(String, CharOffset)> {
++        self.block_list.early_output_mut().stop_waiting_for_report();
+         let completed_block_index = self.block_list.prev_matching_block_from_index(
+             BlockFilter {
+                 include_hidden: true,
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 9c76ea0..750cc44 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -17499,6 +17499,8 @@ impl TerminalView {
+                 .replace_all(copied.as_str(), "\r")
+                 .to_string();
+ 
++            self.report_possible_typeahead(&copied);
++
+             if needs_bracketed_paste {
+                 // If bracketed paste is enabled in the current grid, then we should surround any
+                 // paste operation with `\x1b[200~` and `\x1b[201~` so that the application knows
